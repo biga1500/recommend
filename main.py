@@ -1,50 +1,186 @@
 #!/usr/bin/env python3
 """
 Assessor de Investimentos — Investment Advisor CLI
-Analisa ações com cotações, fundamentos e dividendos via Claude claude-opus-4-6.
+Analisa ações brasileiras e internacionais com base no perfil do investidor.
 
 Usage:
-    python main.py TICKER [TICKER2 ...]
+    python main.py                         # modo interativo (recomendado)
+    python main.py TICKER                  # análise sem perfil
+    python main.py --perfil renda MXRF11.SA TAEE11.SA
+    python main.py --perfil crescimento WEGE3.SA PRIO3.SA
+    python main.py --perfil conservador ITUB4.SA VALE3.SA
 
-Examples:
-    python main.py AAPL
-    python main.py PETR4.SA VALE3.SA ITUB4.SA
-    python main.py MSFT GOOGL NVDA
+Perfis disponíveis: renda | crescimento | conservador
 """
 
 import sys
 import os
 import time
+import argparse
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
+from rich.columns import Columns
 from rich import box
+from rich.prompt import Prompt, IntPrompt
 
 from stock_data import fetch_stock_data
 from advisor import get_recommendation
+from profile import (
+    ProfileType, InvestorProfile, get_profile, all_profiles,
+    PERFIL_RENDA_MENSAL, PERFIL_CRESCIMENTO, PERFIL_CONSERVADOR,
+)
 
 console = Console()
 
+PROFILE_ALIAS = {
+    "renda": ProfileType.RENDA_MENSAL,
+    "renda_mensal": ProfileType.RENDA_MENSAL,
+    "crescimento": ProfileType.CRESCIMENTO,
+    "growth": ProfileType.CRESCIMENTO,
+    "conservador": ProfileType.CONSERVADOR,
+    "conservadora": ProfileType.CONSERVADOR,
+}
+
+
+# ─────────────────────────────────────────────────────────────
+# Banner & UI helpers
+# ─────────────────────────────────────────────────────────────
 
 def print_banner():
-    banner = Text()
-    banner.append("  ASSESSOR DE INVESTIMENTOS  ", style="bold white on dark_blue")
     console.print()
-    console.print(Panel(banner, expand=False, border_style="blue"))
+    console.print(Panel(
+        "[bold white on dark_blue]  ASSESSOR DE INVESTIMENTOS — MERCADO BRASILEIRO  [/]",
+        expand=False,
+        border_style="blue",
+    ))
+    console.print("  Powered by [bold cyan]Claude claude-opus-4-6[/] + [bold green]yfinance[/]\n")
+
+
+def print_profile_card(profile: InvestorProfile):
+    """Display a rich summary card for a profile."""
+    table = Table(box=box.ROUNDED, border_style=profile.cor, show_header=False, expand=False)
+    table.add_column("", style="dim", width=24)
+    table.add_column("", width=52)
+
+    table.add_row("Perfil", f"[bold {profile.cor}]{profile.icone}  {profile.nome}[/]")
+    table.add_row("Objetivo", profile.objetivo)
+    table.add_row("Horizonte", profile.horizonte)
+    table.add_row("Risco", profile.tolerancia_risco)
+    table.add_row("Descrição", f"[italic]{profile.descricao}[/]")
+
+    console.print(table)
+
+
+def print_profile_selection_menu() -> InvestorProfile:
+    """Interactive profile selection menu. Returns chosen profile."""
+    console.print()
+    console.rule("[bold blue]Selecione seu Perfil de Investidor")
+    console.print()
+
+    profiles = all_profiles()
+    for i, p in enumerate(profiles, 1):
+        console.print(
+            Panel(
+                f"[bold {p.cor}]{p.icone}  {p.nome}[/]\n"
+                f"[white]{p.descricao}[/]\n"
+                f"[dim]Horizonte: {p.horizonte}  |  Risco: {p.tolerancia_risco}[/]",
+                title=f"[dim]Opção {i}[/]",
+                border_style=p.cor,
+                expand=False,
+                width=70,
+            )
+        )
+        console.print()
+
+    while True:
+        choice = IntPrompt.ask(
+            "[bold]Digite o número do perfil[/] (1, 2 ou 3)",
+            default=1,
+        )
+        if 1 <= choice <= len(profiles):
+            chosen = profiles[choice - 1]
+            console.print(
+                f"\n[bold green]✓ Perfil selecionado:[/] {chosen.icone} [bold {chosen.cor}]{chosen.nome}[/]\n"
+            )
+            return chosen
+        console.print("[red]Opção inválida. Escolha 1, 2 ou 3.[/]")
+
+
+def print_suggested_tickers(profile: InvestorProfile):
+    """Show suggested tickers for the profile with a prompt to use them."""
+    console.print()
+    console.rule(f"[bold {profile.cor}]{profile.icone} Ativos Sugeridos para o Perfil {profile.nome}")
+    console.print()
+
+    # Split into FIIs and Ações
+    fiis = [a for a in profile.acoes_sugeridas if a.get("tipo") == "FII"]
+    acoes = [a for a in profile.acoes_sugeridas if a.get("tipo") != "FII"]
+
+    def make_table(title: str, items: list[dict], border: str) -> Table:
+        t = Table(
+            title=f"[bold]{title}[/]",
+            box=box.SIMPLE_HEAVY,
+            border_style=border,
+            show_lines=True,
+        )
+        t.add_column("Ticker", style=f"bold {border}", width=14)
+        t.add_column("Nome", width=22)
+        t.add_column("Por que faz sentido?", width=48)
+        for item in items:
+            t.add_row(item["ticker"].replace(".SA", ""), item["nome"], item["motivo"])
+        return t
+
+    if fiis and acoes:
+        console.print(make_table("FIIs", fiis, "yellow"))
+        console.print()
+        console.print(make_table("Ações", acoes, profile.cor))
+    elif fiis:
+        console.print(make_table("FIIs", fiis, "yellow"))
+    else:
+        console.print(make_table("Ações", acoes, profile.cor))
+
+    console.print()
+
+
+def ask_tickers_to_analyze(profile: InvestorProfile) -> list[str]:
+    """Ask which tickers to analyze, with suggested defaults."""
+    suggested = [a["ticker"] for a in profile.acoes_sugeridas[:4]]
+    suggested_str = " ".join(t.replace(".SA", "") for t in suggested)
+
     console.print(
-        "  Powered by [bold cyan]Claude claude-opus-4-6[/] + [bold green]yfinance[/]\n"
+        f"[dim]Sugestão:[/] [cyan]{suggested_str}[/]  [dim](pressione Enter para usar)[/]"
+    )
+    raw = Prompt.ask(
+        "[bold]Tickers para analisar[/] (separados por espaço, sufixo .SA automático para B3)",
+        default=suggested_str,
     )
 
+    tickers = []
+    for t in raw.upper().split():
+        # Auto-append .SA for B3 tickers that don't have it and look Brazilian
+        # (ends with digit or common Brazilian suffixes)
+        if not t.endswith(".SA") and not "." in t and (t[-1].isdigit() or t.endswith(("3", "4", "11"))):
+            t = t + ".SA"
+        tickers.append(t)
+    return tickers
 
-def print_stock_summary_table(stock):
+
+# ─────────────────────────────────────────────────────────────
+# Data display
+# ─────────────────────────────────────────────────────────────
+
+def print_stock_summary_table(stock, profile: InvestorProfile = None):
     """Print a quick-glance data table before the AI analysis."""
+    border = profile.cor if profile else "cyan"
+
     table = Table(
         title=f"[bold]{stock.ticker}[/] — {stock.company_name}",
         box=box.ROUNDED,
-        border_style="cyan",
+        border_style=border,
         show_header=True,
-        header_style="bold cyan",
+        header_style=f"bold {border}",
     )
     table.add_column("Indicador", style="dim", width=28)
     table.add_column("Valor", justify="right", width=22)
@@ -73,77 +209,74 @@ def print_stock_summary_table(stock):
             return "N/A"
         return f"{v*100:.2f}%"
 
-    # Price section
     row("Setor", stock.sector or "N/A", "yellow")
     row("Preço Atual", fmt(stock.current_price, "$"), "bright_green")
     row("Fechamento Anterior", fmt(stock.previous_close, "$"))
-    row("Mínima / Máxima (dia)", f"${fmt(stock.day_low)} / ${fmt(stock.day_high)}")
-    row("Mínima / Máxima (52s)", f"${fmt(stock.week_52_low)} / ${fmt(stock.week_52_high)}")
+    row("Mín / Máx (dia)", f"${fmt(stock.day_low)} / ${fmt(stock.day_high)}")
+    row("Mín / Máx (52 semanas)", f"${fmt(stock.week_52_low)} / ${fmt(stock.week_52_high)}")
     row("Market Cap", fmt_large(stock.market_cap), "cyan")
     row("Beta", fmt(stock.beta))
 
     table.add_section()
 
-    # Valuation
-    row("P/L (TTM)", fmt(stock.pe_ratio), "white")
+    row("P/L (TTM)", fmt(stock.pe_ratio))
     row("P/L Futuro", fmt(stock.forward_pe))
     row("PEG Ratio", fmt(stock.peg_ratio))
     row("P/VP", fmt(stock.price_to_book))
     row("EV/EBITDA", fmt(stock.ev_to_ebitda))
     row("EPS (TTM)", fmt(stock.eps_ttm, "$"))
-    row("EPS Futuro", fmt(stock.eps_forward, "$"))
 
     table.add_section()
 
-    # Profitability
     row("Margem de Lucro", fmt_pct(stock.profit_margin), "green")
-    row("Margem Operacional", fmt_pct(stock.operating_margin))
     row("ROE", fmt_pct(stock.roe), "green")
     row("ROA", fmt_pct(stock.roa))
-    row("Crescimento Receita", fmt_pct(stock.revenue_growth))
-    row("Crescimento Lucro", fmt_pct(stock.earnings_growth))
+    row("Cresc. Receita (YoY)", fmt_pct(stock.revenue_growth))
+    row("Cresc. Lucro (YoY)", fmt_pct(stock.earnings_growth))
 
     table.add_section()
 
-    # Financial health
-    row("Dívida/Patrimônio", fmt(stock.debt_to_equity), "red" if (stock.debt_to_equity or 0) > 2 else "white")
+    row("Dívida / Patrimônio",
+        fmt(stock.debt_to_equity),
+        "red" if (stock.debt_to_equity or 0) > 2 else "white")
     row("Liquidez Corrente", fmt(stock.current_ratio))
-    row("Liquidez Seca", fmt(stock.quick_ratio))
     row("Free Cash Flow", fmt_large(stock.free_cash_flow), "green")
 
     table.add_section()
 
-    # Dividends
-    row("Dividend Yield", fmt_pct(stock.dividend_yield), "bright_yellow")
-    row("Dividendo Anual/Ação", fmt(stock.dividend_rate, "$"))
+    dy_color = "bright_yellow" if (stock.dividend_yield or 0) > 0.05 else "white"
+    row("Dividend Yield", fmt_pct(stock.dividend_yield), dy_color)
+    row("Dividendo Anual / Ação", fmt(stock.dividend_rate, "$"))
     row("Payout Ratio", fmt_pct(stock.payout_ratio))
     row("Yield Médio 5 anos", fmt(stock.five_year_avg_dividend_yield, suffix="%"))
 
     table.add_section()
 
-    # Analyst
     rec = (stock.recommendation or "N/A").upper()
     rec_color = {
-        "BUY": "bright_green",
-        "STRONG_BUY": "green",
-        "HOLD": "yellow",
-        "SELL": "red",
-        "STRONG_SELL": "bright_red",
+        "BUY": "bright_green", "STRONG_BUY": "green",
+        "HOLD": "yellow", "SELL": "red", "STRONG_SELL": "bright_red",
     }.get(rec, "white")
     row("Recomendação Analistas", rec, rec_color)
-    row("Preço-Alvo Médio", fmt(stock.target_mean_price, "$"))
-    row("Preço-Alvo (Min/Max)", f"${fmt(stock.target_low_price)} / ${fmt(stock.target_high_price)}")
+    row("Preço-Alvo (Médio)", fmt(stock.target_mean_price, "$"))
+    row("Preço-Alvo (Min / Max)", f"${fmt(stock.target_low_price)} / ${fmt(stock.target_high_price)}")
     row("Nº de Analistas", str(stock.number_of_analyst_opinions or "N/A"))
 
     console.print(table)
     console.print()
 
 
-def analyze_ticker(ticker: str):
-    console.rule(f"[bold blue]Analisando: {ticker.upper()}")
+# ─────────────────────────────────────────────────────────────
+# Core analysis flow
+# ─────────────────────────────────────────────────────────────
+
+def analyze_ticker(ticker: str, profile: InvestorProfile = None):
+    label = f"{ticker.upper()}"
+    if profile:
+        label += f"  [{profile.icone} {profile.nome}]"
+    console.rule(f"[bold blue]Analisando: {label}")
     console.print()
 
-    # Step 1: Fetch data
     with console.status(f"[cyan]Buscando dados de mercado para [bold]{ticker}[/]...", spinner="dots"):
         try:
             stock = fetch_stock_data(ticker)
@@ -153,21 +286,22 @@ def analyze_ticker(ticker: str):
 
     if stock.current_price is None:
         console.print(f"[red]Ticker '{ticker}' não encontrado ou sem dados disponíveis.[/]")
+        console.print("[dim]Dica: Para ações da B3, use o sufixo .SA (ex: PETR4.SA, MXRF11.SA)[/]")
         return
 
-    # Step 2: Show data table
-    print_stock_summary_table(stock)
+    print_stock_summary_table(stock, profile)
 
-    # Step 3: AI recommendation (streams directly to console)
+    profile_label = f"{profile.icone} {profile.nome}" if profile else "Geral"
     console.print(Panel(
-        "[bold cyan]Gerando análise com Claude claude-opus-4-6...[/]",
+        f"[bold cyan]Gerando análise com Claude claude-opus-4-6...[/]\n"
+        f"[dim]Perfil: {profile_label}[/]",
         border_style="cyan",
         expand=False,
     ))
     console.print()
 
     try:
-        _, recommendation = get_recommendation(ticker)
+        _, _ = get_recommendation(ticker, profile)
     except Exception as e:
         console.print(f"[red]Erro ao gerar recomendação: {e}[/]")
         return
@@ -177,44 +311,80 @@ def analyze_ticker(ticker: str):
     console.print()
 
 
+# ─────────────────────────────────────────────────────────────
+# Entry point
+# ─────────────────────────────────────────────────────────────
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Assessor de Investimentos — B3 & Mercado Internacional",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    parser.add_argument(
+        "tickers",
+        nargs="*",
+        help="Tickers para analisar (ex: PETR4.SA WEGE3.SA AAPL)",
+    )
+    parser.add_argument(
+        "--perfil", "-p",
+        choices=list(PROFILE_ALIAS.keys()),
+        metavar="PERFIL",
+        help="Perfil do investidor: renda | crescimento | conservador",
+    )
+    return parser.parse_args()
+
+
 def main():
     print_banner()
 
-    if len(sys.argv) < 2:
-        # Interactive mode
-        console.print("[yellow]Nenhum ticker fornecido. Modo interativo.[/]\n")
-        console.print("Digite um ou mais tickers separados por espaço (ex: AAPL MSFT PETR4.SA):")
-        user_input = input(">>> ").strip()
-        tickers = user_input.upper().split()
-        if not tickers:
-            console.print("[red]Nenhum ticker informado. Encerrando.[/]")
-            sys.exit(1)
-    else:
-        tickers = [t.upper() for t in sys.argv[1:]]
-
-    # Validate API key
     if not os.environ.get("ANTHROPIC_API_KEY"):
         console.print(
-            "[bold red]ERRO:[/] Variável de ambiente [bold]ANTHROPIC_API_KEY[/] não definida.\n"
-            "Configure-a antes de executar:\n"
+            "[bold red]ERRO:[/] Variável [bold]ANTHROPIC_API_KEY[/] não definida.\n"
+            "Configure antes de executar:\n"
             "  [dim]export ANTHROPIC_API_KEY=sua_chave_aqui[/]"
         )
         sys.exit(1)
 
+    args = parse_args()
+
+    # Resolve profile from flag if provided
+    profile: InvestorProfile | None = None
+    if args.perfil:
+        profile = get_profile(PROFILE_ALIAS[args.perfil])
+        print_profile_card(profile)
+        console.print()
+
+    # Interactive mode when no args given
+    if not args.tickers and not args.perfil:
+        profile = print_profile_selection_menu()
+        print_profile_card(profile)
+        print_suggested_tickers(profile)
+        tickers = ask_tickers_to_analyze(profile)
+    elif not args.tickers:
+        # Profile given but no tickers — show suggestions and ask
+        print_suggested_tickers(profile)
+        tickers = ask_tickers_to_analyze(profile)
+    else:
+        tickers = [t.upper() for t in args.tickers]
+
+    if not tickers:
+        console.print("[red]Nenhum ticker informado. Encerrando.[/]")
+        sys.exit(1)
+
+    # Run analysis for each ticker
     for i, ticker in enumerate(tickers):
         if i > 0:
             console.print()
-            time.sleep(1)  # brief pause between tickers
-        analyze_ticker(ticker)
+            time.sleep(1)
+        analyze_ticker(ticker, profile)
 
-    console.print(
-        Panel(
-            "[bold green]Análise concluída![/]\n"
-            "[dim]Lembre-se: esta análise é informativa. Consulte um assessor financeiro habilitado antes de investir.[/]",
-            border_style="green",
-            expand=False,
-        )
-    )
+    console.print(Panel(
+        "[bold green]Análise concluída![/]\n"
+        "[dim]Esta análise é informativa. Consulte um assessor financeiro habilitado antes de investir.[/]",
+        border_style="green",
+        expand=False,
+    ))
 
 
 if __name__ == "__main__":
